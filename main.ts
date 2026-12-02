@@ -1,83 +1,66 @@
-// Trend Rider — a slow EMA gap-band trend bot for the xStocks 24h race.
+// Trend Rider — long-only EMA gap-band trend rider for the four tokenized
+// stocks/ETFs (NVDAX, QQQX, SPYX, TSLAX) in stocks-race-24h-20261202-0400.
 //
-// Idea (one ride at a time, few trades, small drawdown):
-//   - Per symbol, ride the trend only when the fast EMA (45 bars) sits clearly
-//     above the slow EMA (135 bars): gap >= 10 bps and still widening.
-//   - Enter in up to 5 small tranches of 10% of equity each (max 50% weight),
-//     adding a tranche only as the price proves the move (+30/+60/+90/+120 bps
-//     above the first entry). Small tranches keep any one entry cheap and let a
-//     real rally build the position for us.
-//   - Take profit on a ladder: sell half of what is left at +80, +160, +240 and
-//     +320 bps over the average cost, so a big ride banks money on the way up.
-//   - What is left rides a 150 bps trailing stop from its peak, or exits when the
-//     EMA gap crosses back below zero.
-//   - After a full exit, wait 120 bars before re-entering the same symbol: the
-//     re-entries that fire right after an exit are usually the top of a dead
-//     rally, and the wait keeps the bot out of them.
-//   - Every order caps slippage at 100 bps past the close it was decided on.
-//   - Long only, no leverage, no clock, no randomness: the same bars always give
-//     the same orders (float64 arithmetic only, fixed symbol order).
+// Idea: a full round trip costs ~42 bps in fees, slippage and impact, so the
+// bot only trades when a real trend is running and then rides it with small
+// tranches, banking profit on the way up instead of churning.
 //
-// Dev window (local grade): net PnL +$7.71, 35 trades, max drawdown 0.41%.
-// Walk-forward 240-bar folds: +0.00 / +8.34 / +0.05 / +1.88 / -1.72 / -0.83
-// (mean +$1.29 per fold, worst fold -$1.72). Beats every kit baseline
-// (best baseline: buy-and-hold +$1.96 on 4 trades; the active baselines all lose
-// $30+ to churn).
+// Per symbol, independently:
+//   * Trend: EMA(45) above EMA(135) by at least 10 bps, and the gap still
+//     widening versus the previous bar. No trend, no trade.
+//   * Entries: up to 5 tranches of 10% of equity each (50% max weight). A new
+//     tranche is added only after the price has proved the move: +30 bps
+//     per extra tranche above the first entry price (+30/+60/+90/+120).
+//   * Profit ladder: sell half of what is left at +80/+160/+240/+320 bps
+//     over the average cost, so a long ride banks money on the way up.
+//   * Exit: sell everything on a 150 bps trailing stop from the peak since
+//     entry, or when the EMA gap crosses back below zero. After a full exit
+//     the symbol rests for 120 bars before it may re-enter.
+//   * Every order caps slippage at 100 bps past the close it was decided on.
+//
+// Deterministic: float64 arithmetic only, symbols always handled in hello
+// order, no clock, no randomness, no network, no files.
 
-import { runBars, type Bar, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
+import {
+  BPS,
+  runBars,
+  type Bar,
+  type BarsState,
+  type BuyInput,
+  type Fill,
+  type SellInput,
+} from './vendor/makefun-bars.ts';
 
 const FAST_SPAN = 45;
 const SLOW_SPAN = 135;
-/** Enter when the EMA gap is at least this wide (bps) and still widening. */
-const ENTRY_GAP_BPS = 10;
-/** Full exit when the gap falls below this (bps). */
-const EXIT_GAP_BPS = 0;
-/** One tranche is this share of equity (bps): 10% x 5 tranches = 50% max weight. */
-const STAKE_BPS = 1000;
+const GAP_MIN_BPS = 10;
+const TRANCHE_EQUITY_BPS = 1000; // 10% of equity per tranche
 const MAX_TRANCHES = 5;
-/** Add tranche n+1 once the price is this far (bps) above the first entry. */
-const PYRAMID_BPS = [30, 60, 90, 120];
-/** Ladder: sell half of what is left at each of these gains (bps) over avg cost. */
-const TAKE_PROFIT_BPS = [80, 160, 240, 320];
-/** Trailing stop (bps) below the peak since entry. */
+const ADD_STEP_BPS = 30; // each extra tranche needs +30 bps more
+const LADDER_BPS = [80, 160, 240, 320];
 const TRAIL_BPS = 150;
-/** Bars to wait after a full exit before re-entering the same symbol. */
 const COOLDOWN_BARS = 120;
+// Price-confirmation for a fresh entry: the close must already sit at least
+// this far above the fast EMA. The EMA gap alone fires the moment the two
+// averages cross 10 bps, while the price is still hugging the fast EMA —
+// five of the seven losing rides on the dev window entered exactly like
+// that (close only 11–19 bps above EMA(45)) and then fizzled into the
+// trailing stop, while both big winning rides entered with the close 30+ bps
+// above EMA(45). Requiring the price to confirm the move filters those
+// marginal crossovers without moving the entry bar of a real trend.
+const ENTRY_CONFIRM_BPS = 20;
 const MAX_SLIPPAGE_BPS = 100;
-/** $1 in quote units (the minimum notional the market accepts). */
-const MIN_NOTIONAL = 1_000_000n;
 
-/** One EMA over closes, seeded as the mean of its first span of closes. */
+// One exponential average: seeded with the mean of its first `span` closes,
+// then the usual 2 / (span + 1) recursion. Float64, so identical bars give
+// identical values on every run.
 interface Ema {
   span: number;
   warm: number[];
   value: number | null;
 }
 
-interface SymbolState {
-  fast: Ema;
-  slow: Ema;
-  /** fast - slow in bps after the previous bar (null until both EMAs exist). */
-  prevGap: number | null;
-  /** Highest close since the current position opened (raw price units). */
-  peak: number;
-  /** Tranches bought into the current position. */
-  tranches: number;
-  /** Take-profit rungs already taken on the current position. */
-  tpLevel: number;
-  /** Close at the first tranche's entry (raw price units). */
-  firstPrice: number;
-  /** Batch seq of the last full exit. */
-  lastExit: number;
-}
-
-const symbols = new Map<string, SymbolState>();
-
-function newEma(span: number): Ema {
-  return { span, warm: [], value: null };
-}
-
-function pushEma(e: Ema, close: number): void {
+function emaStep(e: Ema, close: number): void {
   if (e.value !== null) {
     e.value += (2 / (e.span + 1)) * (close - e.value);
     return;
@@ -88,112 +71,220 @@ function pushEma(e: Ema, close: number): void {
   }
 }
 
-/** Gain of the held position over its average cost, in bps (float). */
-function positionGainBps(state: BarsState, symbol: string, held: { qty: bigint; cost: bigint }): number {
-  const value = state.value(symbol, held.qty);
-  if (held.cost === 0n || value === 0n) return 0;
-  return (Number(value) / Number(held.cost) - 1) * 10_000;
+// Everything the bot remembers about one symbol's current ride.
+interface Ride {
+  fast: Ema;
+  slow: Ema;
+  prevGapBps: number | null; // gap on the previous bar, null until both EMAs run
+  firstPrice: number | null; // raw close at the first tranche of this ride
+  peak: number | null; // highest raw close since entry
+  rung: number; // next profit-ladder rung to take (index into LADDER_BPS)
+  tranches: number; // tranches bought in this ride (sent, net of rejections)
+  pendingBuy: boolean; // a buy is in flight (fills on the next batch)
+  pendingSell: boolean; // a sell is in flight
+  coolUntil: number; // earliest seq the symbol may re-enter
+}
+
+function newRide(): Ride {
+  return {
+    fast: { span: FAST_SPAN, warm: [], value: null },
+    slow: { span: SLOW_SPAN, warm: [], value: null },
+    prevGapBps: null,
+    firstPrice: null,
+    peak: null,
+    rung: 0,
+    tranches: 0,
+    pendingBuy: false,
+    pendingSell: false,
+    coolUntil: -1,
+  };
+}
+
+// Orders we have sent but whose fill has not come back yet, keyed by the
+// client id we assigned. Needed so a rejected buy does not leave a phantom
+// tranche behind, and so we never stack two sells on the same position.
+type PendingKind = 'buy' | 'sell-half' | 'sell-all';
+const pending = new Map<string, { symbol: string; kind: PendingKind }>();
+
+const rides = new Map<string, Ride>();
+
+function rideFor(symbol: string): Ride {
+  let r = rides.get(symbol);
+  if (r === undefined) {
+    r = newRide();
+    rides.set(symbol, r);
+  }
+  return r;
+}
+
+// Average cost of a held position as a raw price (same scale as bar.c):
+// cost is in quote units, qty in qty_scale units, price in price_scale.
+function avgCostRaw(state: BarsState, symbol: string, held: { qty: bigint; cost: bigint }): number {
+  const meta = state.symbols.get(symbol);
+  if (meta === undefined || held.qty === 0n) return 0;
+  const factor = 10 ** (meta.qty_scale + meta.price_scale - state.hello.capital.quote_scale);
+  return (Number(held.cost) * factor) / Number(held.qty);
+}
+
+// Fold the previous batch's fills into the per-symbol ride state.
+function applyFills(state: BarsState, fills: Fill[]): void {
+  for (const fill of fills) {
+    const p = pending.get(fill.client_id);
+    if (p === undefined) continue;
+    pending.delete(fill.client_id);
+    const r = rideFor(p.symbol);
+    if (p.kind === 'buy') {
+      r.pendingBuy = false;
+      if (fill.status === 'rejected') {
+        // The tranche never happened: do not count it, and if it was the
+        // first tranche the ride never started.
+        r.tranches = Math.max(0, r.tranches - 1);
+        if (r.tranches === 0) {
+          r.firstPrice = null;
+          r.peak = null;
+        }
+      }
+    } else {
+      r.pendingSell = false;
+      if (fill.status === 'filled' && p.kind === 'sell-all') {
+        r.tranches = 0;
+        r.firstPrice = null;
+        r.peak = null;
+        r.rung = 0;
+        r.coolUntil = state.seq + COOLDOWN_BARS;
+      }
+    }
+  }
 }
 
 await runBars({
   onBatch(state, batch) {
-    // Update indicators from this batch's bars.
-    const fresh = new Set<string>();
+    applyFills(state, batch.fills);
+
+    // Update the EMAs from this batch's bars, remembering each symbol's gap.
+    const gaps = new Map<string, number | null>();
+    const closes = new Map<string, number>();
     for (const bar of batch.bars) {
-      let s = symbols.get(bar.symbol);
-      if (s === undefined) {
-        s = {
-          fast: newEma(FAST_SPAN),
-          slow: newEma(SLOW_SPAN),
-          prevGap: null,
-          peak: 0,
-          tranches: 0,
-          tpLevel: 0,
-          firstPrice: 0,
-          lastExit: -1_000_000,
-        };
-        symbols.set(bar.symbol, s);
-      }
-      pushEma(s.fast, Number(bar.c));
-      pushEma(s.slow, Number(bar.c));
-      fresh.add(bar.symbol);
+      const r = rideFor(bar.symbol);
+      const close = Number(bar.c);
+      closes.set(bar.symbol, close);
+      emaStep(r.fast, close);
+      emaStep(r.slow, close);
+      const gap =
+        r.fast.value !== null && r.slow.value !== null && r.slow.value !== 0
+          ? ((r.fast.value - r.slow.value) / r.slow.value) * 10000
+          : null;
+      gaps.set(bar.symbol, gap);
     }
     if (state.warmingUp) return [];
 
+    const { caps, fees } = state.hello;
+    const minNotional = BigInt(fees.min_notional_quote_units);
     const orders: (BuyInput | SellInput)[] = [];
     let cashLeft = state.cash;
 
     for (const { symbol } of state.hello.symbols) {
-      if (!fresh.has(symbol)) continue;
-      const s = symbols.get(symbol)!;
-      const close = Number(state.close(symbol));
-      const fast = s.fast.value;
-      const slow = s.slow.value;
-      if (fast === null || slow === null || slow === 0) continue;
-      const gapBps = ((fast - slow) / slow) * 10_000;
-      const prevGap = s.prevGap;
-      s.prevGap = gapBps;
-
+      if (orders.length >= caps.max_orders_per_bar) break;
+      const close = closes.get(symbol);
+      const gap = gaps.get(symbol);
+      if (close === undefined || gap === undefined || gap === null) continue;
+      const r = rideFor(symbol);
       const held = state.positions.get(symbol);
-      if (held === undefined) {
-        // Nothing held: any local position state is stale (a fill was rejected
-        // or the exit landed), so reset it before deciding on an entry.
-        s.tranches = 0;
-        s.tpLevel = 0;
-        s.firstPrice = 0;
-        s.peak = 0;
-        if (state.seq - s.lastExit < COOLDOWN_BARS) continue;
-        if (gapBps >= ENTRY_GAP_BPS && prevGap !== null && gapBps > prevGap) {
-          let amount = (state.equity * BigInt(STAKE_BPS)) / 10_000n;
+      const prevGap = r.prevGapBps;
+      // The widening test compares this bar's gap with the previous bar's.
+      r.prevGapBps = gap;
+
+      if (r.pendingBuy || r.pendingSell) continue;
+
+      if (held !== undefined && held.qty > 0n) {
+        // --- Riding a position -------------------------------------------
+        if (r.firstPrice === null) {
+          r.firstPrice = avgCostRaw(state, symbol, held);
+          r.rung = 0;
+        }
+        if (r.peak === null || close > r.peak) r.peak = close;
+        const avg = avgCostRaw(state, symbol, held);
+        const gainBps = avg > 0 ? ((close - avg) / avg) * 10000 : 0;
+
+        // Full exit: trend reversed, or trailing stop hit.
+        if (gap < 0 || close <= r.peak * (1 - TRAIL_BPS / 10000)) {
+          const id = state.clientId();
+          pending.set(id, { symbol, kind: 'sell-all' });
+          r.pendingSell = true;
+          orders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+          continue;
+        }
+        // Profit ladder: bank half of what is left at the next rung.
+        if (r.rung < LADDER_BPS.length && gainBps >= LADDER_BPS[r.rung]!) {
+          const half = held.qty / 2n;
+          if (half > 0n && state.value(symbol, half) >= minNotional) {
+            const id = state.clientId();
+            pending.set(id, { symbol, kind: 'sell-half' });
+            r.pendingSell = true;
+            r.rung += 1;
+            orders.push({ side: 'sell', symbol, qty: half, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+          } else if (half > 0n) {
+            // Position too small to halve: take the rung by exiting instead
+            // of leaving a dust position behind.
+            const id = state.clientId();
+            pending.set(id, { symbol, kind: 'sell-all' });
+            r.pendingSell = true;
+            orders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+          }
+          continue;
+        }
+        // Add a tranche only as the price proves the move, while the trend
+        // is still on and there is weight room left.
+        if (
+          r.tranches > 0 &&
+          r.tranches < MAX_TRANCHES &&
+          r.firstPrice !== null &&
+          gap >= GAP_MIN_BPS &&
+          close >= r.firstPrice * (1 + (r.tranches * ADD_STEP_BPS) / 10000)
+        ) {
+          let slice = (state.equity * BigInt(TRANCHE_EQUITY_BPS)) / BPS;
           const room = state.weightRoom(symbol);
-          if (amount > room) amount = room;
-          if (amount > cashLeft) amount = cashLeft;
-          if (amount < MIN_NOTIONAL) continue;
-          orders.push({ side: 'buy', symbol, notional_quote_units: amount, max_slippage_bps: MAX_SLIPPAGE_BPS });
-          cashLeft -= amount;
-          s.tranches = 1;
-          s.peak = close;
-          s.tpLevel = 0;
-          s.firstPrice = close;
+          if (slice > room) slice = room;
+          if (slice > cashLeft) slice = cashLeft;
+          if (slice >= minNotional) {
+            const id = state.clientId();
+            pending.set(id, { symbol, kind: 'buy' });
+            r.pendingBuy = true;
+            r.tranches += 1;
+            cashLeft -= slice;
+            orders.push({ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+          }
         }
         continue;
       }
 
-      // A position is held: manage the exit first, then the pyramid.
-      if (close > s.peak) s.peak = close;
-      const gainBps = positionGainBps(state, symbol, held);
-      const trailBps = ((s.peak - close) / s.peak) * 10_000;
-      if (gapBps < EXIT_GAP_BPS || trailBps >= TRAIL_BPS) {
-        orders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-        s.tranches = 0;
-        s.tpLevel = 0;
-        s.firstPrice = 0;
-        s.peak = 0;
-        s.lastExit = state.seq;
-        continue;
+      // --- Flat: look for a fresh entry ----------------------------------
+      if (r.tranches > 0) {
+        // No position but tranches counted: a buy must have been rejected
+        // after the fill bookkeeping above, or a ride just ended. Reset.
+        r.tranches = 0;
+        r.firstPrice = null;
+        r.peak = null;
+        r.rung = 0;
       }
-      const nextTp = s.tpLevel < TAKE_PROFIT_BPS.length ? TAKE_PROFIT_BPS[s.tpLevel] : null;
-      if (nextTp !== null && gainBps >= nextTp) {
-        let qty = held.qty / 2n;
-        if (qty === 0n) qty = held.qty;
-        // A sell under $1 is refused unless it empties the position: sell all.
-        if (state.value(symbol, qty) < MIN_NOTIONAL) qty = held.qty;
-        orders.push({ side: 'sell', symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-        s.tpLevel += 1;
-        continue;
-      }
-      if (s.tranches < MAX_TRANCHES && s.firstPrice > 0) {
-        const riseBps = ((close - s.firstPrice) / s.firstPrice) * 10_000;
-        if (riseBps >= PYRAMID_BPS[s.tranches - 1] && gapBps >= ENTRY_GAP_BPS) {
-          let amount = (state.equity * BigInt(STAKE_BPS)) / 10_000n;
-          const room = state.weightRoom(symbol);
-          if (amount > room) amount = room;
-          if (amount > cashLeft) amount = cashLeft;
-          if (amount < MIN_NOTIONAL) continue;
-          orders.push({ side: 'buy', symbol, notional_quote_units: amount, max_slippage_bps: MAX_SLIPPAGE_BPS });
-          cashLeft -= amount;
-          s.tranches += 1;
-        }
+      if (state.seq < r.coolUntil) continue;
+      if (prevGap === null) continue;
+      if (r.fast.value === null) continue;
+      if (gap >= GAP_MIN_BPS && gap > prevGap && close >= r.fast.value * (1 + ENTRY_CONFIRM_BPS / 10000)) {
+        let slice = (state.equity * BigInt(TRANCHE_EQUITY_BPS)) / BPS;
+        const room = state.weightRoom(symbol);
+        if (slice > room) slice = room;
+        if (slice > cashLeft) slice = cashLeft;
+        if (slice < minNotional) continue;
+        const id = state.clientId();
+        pending.set(id, { symbol, kind: 'buy' });
+        r.pendingBuy = true;
+        r.tranches = 1;
+        r.firstPrice = close;
+        r.peak = close;
+        r.rung = 0;
+        cashLeft -= slice;
+        orders.push({ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
       }
     }
     return orders;
